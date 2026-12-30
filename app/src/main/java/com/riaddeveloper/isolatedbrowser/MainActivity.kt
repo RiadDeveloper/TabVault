@@ -45,7 +45,9 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.net.URLEncoder
+import java.util.zip.ZipInputStream
 import java.util.UUID
 
 class MainActivity : Activity() {
@@ -99,6 +101,7 @@ class MainActivity : Activity() {
         findViewById<TextView>(R.id.btnTabs).setOnClickListener { showTabOverview() }
         findViewById<TextView>(R.id.btnNewTab).setOnClickListener { promptNewTab() }
         findViewById<TextView>(R.id.btnScripts).setOnClickListener { showScripts() }
+        findViewById<TextView>(R.id.btnSettings).setOnClickListener { showSettings() }
 
         addressBar.setOnEditorActionListener { _, actionId, event ->
             val go = actionId == EditorInfo.IME_ACTION_GO ||
@@ -325,7 +328,9 @@ class MainActivity : Activity() {
             }
             chip.addView(label)
             chip.addView(close)
+            chip.alpha = 0f
             tabStrip.addView(chip)
+            chip.animate().alpha(1f).setDuration(160).start()
         }
         tabScroll.post { tabScroll.fullScroll(View.FOCUS_RIGHT) }
     }
@@ -441,6 +446,8 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
             )
         })
+        overlay.alpha = 0f
+        overlay.translationY = dp(24).toFloat()
         root.addView(
             overlay,
             FrameLayout.LayoutParams(
@@ -448,6 +455,143 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+        overlay.animate().alpha(1f).translationY(0f).setDuration(220).start()
+    }
+
+    // ------------------------------------------------------------- settings
+    private fun prefBool(key: String, def: Boolean): Boolean =
+        getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(key, def)
+
+    private fun prefString(key: String, def: String): String =
+        getSharedPreferences(PREFS, MODE_PRIVATE).getString(key, def) ?: def
+
+    private fun setPref(key: String, value: Any) {
+        val edit = getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+        when (value) {
+            is Boolean -> edit.putBoolean(key, value)
+            is Int -> edit.putInt(key, value)
+            else -> edit.putString(key, value.toString())
+        }
+        edit.apply()
+    }
+
+    private fun applySettings(webView: WebView) {
+        webView.settings.javaScriptEnabled = prefBool("js", true)
+        webView.settings.loadsImagesAutomatically = !prefBool("block_images", false)
+        webView.settings.mediaPlaybackRequiresUserGesture =
+            !prefBool("autoplay", true)
+        webView.settings.setSupportMultipleWindows(!prefBool("block_popups", false))
+        webView.settings.textZoom = prefString("text_zoom", "100").toIntOrNull() ?: 100
+        if (prefBool("desktop", false)) {
+            webView.settings.userAgentString =
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
+                    "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+            webView.settings.loadWithOverviewMode = true
+            webView.settings.useWideViewPort = true
+        }
+    }
+
+    private fun showSettings() {
+        val root = findViewById<FrameLayout>(android.R.id.content)
+        val overlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(getColor(R.color.bg))
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            alpha = 0f
+        }
+        fun close() { root.removeView(overlay) }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Settings"
+            textSize = 20f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(getColor(R.color.text))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        header.addView(TextView(this).apply {
+            text = "Done"
+            textSize = 15f
+            setTextColor(getColor(R.color.teal))
+            setPadding(dp(12), dp(8), dp(4), dp(8))
+            setOnClickListener { close() }
+        })
+        overlay.addView(header)
+
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun toggle(title: String, sub: String, key: String, def: Boolean) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(12), dp(4), dp(12))
+            }
+            val texts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            texts.addView(TextView(this).apply {
+                text = title; textSize = 15f; setTextColor(getColor(R.color.text))
+            })
+            texts.addView(TextView(this).apply {
+                text = sub; textSize = 12f; setTextColor(getColor(R.color.text_dim))
+            })
+            row.addView(texts)
+            row.addView(CheckBox(this).apply {
+                isChecked = prefBool(key, def)
+                setOnCheckedChangeListener { _, checked ->
+                    setPref(key, checked)
+                    tabs.forEach { it.webView?.let { w -> applySettings(w) } }
+                }
+            })
+            list.addView(row)
+        }
+        fun choice(title: String, key: String, options: List<String>, def: String) {
+            list.addView(TextView(this).apply {
+                text = "$title: ${prefString(key, def)}"
+                textSize = 15f
+                setTextColor(getColor(R.color.text))
+                setPadding(dp(4), dp(14), dp(4), dp(14))
+                setOnClickListener {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle(title)
+                        .setItems(options.toTypedArray()) { _, which ->
+                            setPref(key, options[which])
+                            close(); showSettings()
+                        }
+                        .show()
+                }
+            })
+        }
+
+        toggle("Developer mode", "Load extension files in Ext", "dev_mode", false)
+        toggle("Desktop site", "Request desktop pages", "desktop", false)
+        toggle("JavaScript", "Allow sites to run JavaScript", "js", true)
+        toggle("Block images", "Faster, less data", "block_images", false)
+        toggle("Autoplay media", "Video and audio can start alone", "autoplay", true)
+        toggle("Block popups", "Stop sites opening new windows", "block_popups", false)
+        choice("Search engine", "search_engine",
+            listOf("Google", "DuckDuckGo", "Bing"), "Google")
+        choice("Text size %", "text_zoom",
+            listOf("80", "90", "100", "110", "125", "150"), "100")
+        choice("Download connections", "dl_connections",
+            listOf("1", "2", "4", "8"), "4")
+        list.addView(TextView(this).apply {
+            text = "TabVault  •  Developed by Riad Developer"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(getColor(R.color.text_dim))
+            setPadding(0, dp(24), 0, dp(8))
+        })
+        overlay.addView(ScrollView(this).apply {
+            addView(list)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        })
+        root.addView(overlay, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        overlay.animate().alpha(1f).setDuration(180).start()
     }
 
     // ------------------------------------------------- scripts (extensions)
@@ -473,11 +617,15 @@ class MainActivity : Activity() {
         val dialog = AlertDialog.Builder(this)
             .setTitle("Scripts")
             .setMessage(
-                "Chrome extensions cannot run inside Android WebView. " +
-                    "Instead, add a userscript: your JavaScript runs on matching pages."
+                "Chrome extensions cannot fully run inside Android WebView. " +
+                    "Content scripts from an extension file can run here. " +
+                    "Background, popup and chrome.* APIs cannot."
             )
             .setView(ScrollView(this).apply { addView(list) })
             .setPositiveButton("Add script") { _, _ -> editScript(-1) }
+            .setNeutralButton(
+                if (prefBool("dev_mode", false)) "Load extension file" else null
+            ) { _, _ -> pickExtensionFile() }
             .setNegativeButton("Close", null)
             .create()
         if (scripts.length() == 0) {
@@ -505,6 +653,101 @@ class MainActivity : Activity() {
             })
         }
         dialog.show()
+    }
+
+    private fun pickExtensionFile() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        runCatching {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQUEST_EXT)
+        }
+    }
+
+    // Load a .zip or .crx extension: read manifest.json, take its
+    // content scripts, and run them like userscripts on matching sites.
+    private fun importExtension(uri: Uri) {
+        Thread {
+            val result = runCatching {
+                val bytes = contentResolver.openInputStream(uri)?.readBytes()
+                    ?: error("Could not read file")
+                // .crx has a header before the zip data.
+                var offset = 0
+                for (i in 0 until bytes.size - 3) {
+                    if (bytes[i] == 'P'.code.toByte() && bytes[i + 1] == 'K'.code.toByte()) {
+                        offset = i; break
+                    }
+                }
+                val files = mutableMapOf<String, String>()
+                ZipInputStream(ByteArrayInputStream(bytes, offset, bytes.size - offset))
+                    .use { zip ->
+                        var entry = zip.nextEntry
+                        while (entry != null) {
+                            if (!entry.isDirectory &&
+                                (entry.name.endsWith(".json") || entry.name.endsWith(".js"))
+                            ) {
+                                files[entry.name] =
+                                    zip.readBytes().toString(Charsets.UTF_8)
+                            }
+                            entry = zip.nextEntry
+                        }
+                    }
+                val manifestText = files["manifest.json"]
+                    ?: files.entries.firstOrNull { it.key.endsWith("manifest.json") }?.value
+                    ?: error("No manifest.json in this file")
+                val manifest = JSONObject(manifestText)
+                val extName = manifest.optString("name", "Extension")
+                val scripts = loadScripts()
+                var added = 0
+                val contentScripts = manifest.optJSONArray("content_scripts")
+                if (contentScripts != null) {
+                    for (i in 0 until contentScripts.length()) {
+                        val cs = contentScripts.optJSONObject(i) ?: continue
+                        val matches = cs.optJSONArray("matches")
+                        var match = "*"
+                        if (matches != null && matches.length() > 0) {
+                            // *://*.example.com/* -> example.com
+                            match = matches.optString(0)
+                                .substringAfter("://").substringBefore("/")
+                                .removePrefix("*.").removePrefix("*")
+                                .ifBlank { "*" }
+                        }
+                        val jsFiles = cs.optJSONArray("js") ?: continue
+                        val code = StringBuilder()
+                        for (j in 0 until jsFiles.length()) {
+                            val path = jsFiles.optString(j)
+                            files[path]?.let { code.append(it).append("\n") }
+                                ?: files.entries.firstOrNull {
+                                    it.key.endsWith("/$path") || it.key == path
+                                }?.value?.let { code.append(it).append("\n") }
+                        }
+                        if (code.isNotBlank()) {
+                            scripts.put(
+                                JSONObject()
+                                    .put("name", "$extName (content script)")
+                                    .put("match", match)
+                                    .put("code", code.toString())
+                                    .put("enabled", true)
+                            )
+                            added++
+                        }
+                    }
+                }
+                if (added == 0) error("No content scripts found in $extName")
+                saveScripts(scripts)
+                "$extName: $added content script(s) added"
+            }
+            runOnUiThread {
+                Toast.makeText(
+                    this,
+                    result.getOrElse { it.message ?: "Import failed" },
+                    Toast.LENGTH_LONG
+                ).show()
+                if (result.isSuccess) currentTab?.webView?.reload()
+            }
+        }.start()
     }
 
     private fun editScript(index: Int) {
@@ -752,7 +995,28 @@ class MainActivity : Activity() {
         }
 
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-            runCatching {
+            val cookies = runCatching {
+                if (isolationSupported) {
+                    ProfileStore.getInstance()
+                        .getProfile(tab.profileName)?.cookieManager?.getCookie(url)
+                } else CookieManager.getInstance().getCookie(url)
+            }.getOrNull()
+            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            Toast.makeText(this, "Downloading $fileName…", Toast.LENGTH_SHORT).show()
+            FastDownloader.download(
+                this, url, fileName, cookies, userAgent,
+                prefString("dl_connections", "4").toIntOrNull() ?: 4
+            ) { ok, msg ->
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        if (ok) "Download complete: $msg"
+                        else "Download paused, tap again to resume",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            if (false) runCatching {
                 val request = DownloadManager.Request(Uri.parse(url)).apply {
                     setMimeType(mimeType)
                     addRequestHeader("User-Agent", userAgent)
@@ -783,6 +1047,7 @@ class MainActivity : Activity() {
 
     private fun loadInTab(tab: BrowserTab, url: String) {
         val webView = ensureWebView(tab)
+        applySettings(webView)
         tab.url = url
         if (url == BrowserTab.HOME_URL) {
             tab.title = "New tab"
@@ -806,8 +1071,14 @@ class MainActivity : Activity() {
         val url = when {
             text.startsWith("http://") || text.startsWith("https://") -> text
             text.contains(".") && !text.contains(" ") -> "https://$text"
-            else -> "https://www.google.com/search?q=" +
-                URLEncoder.encode(text, "UTF-8")
+            else -> {
+                val q = URLEncoder.encode(text, "UTF-8")
+                when (prefString("search_engine", "Google")) {
+                    "DuckDuckGo" -> "https://duckduckgo.com/?q=$q"
+                    "Bing" -> "https://www.bing.com/search?q=$q"
+                    else -> "https://www.google.com/search?q=$q"
+                }
+            }
         }
         hideKeyboard()
         currentTab?.let { loadInTab(it, url) }
@@ -921,6 +1192,7 @@ class MainActivity : Activity() {
           <a href="https://www.youtube.com">YouTube</a>
           <a href="https://github.com">GitHub</a>
         </div>
+        <p style="margin-top:36px;font-size:12px">TabVault &bull; Developed by Riad Developer</p>
         </body></html>
     """.trimIndent()
 
@@ -963,6 +1235,10 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_EXT) {
+            if (resultCode == RESULT_OK) data?.data?.let { importExtension(it) }
+            return
+        }
         if (requestCode == REQUEST_FILE) {
             val result = if (resultCode == RESULT_OK && data != null) {
                 WebChromeClient.FileChooserParams.parseResult(resultCode, data)
@@ -1009,5 +1285,6 @@ class MainActivity : Activity() {
         private const val REQUEST_GEO = 1003
         private const val REQUEST_NOTIF = 1004
         private const val KEY_SCRIPTS = "scripts"
+        private const val REQUEST_EXT = 1005
     }
 }
