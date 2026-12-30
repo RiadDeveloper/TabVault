@@ -1,0 +1,8 @@
+<resources>
+    <color name="bg">#111317</color>
+    <color name="surface">#1B1E24</color>
+    <color name="surface_light">#262B33</color>
+    <color name="teal">#48F5E2</color>
+    <color name="text">#F2F4F6</color>
+    <color name="text_dim">#9AA3AD</color>
+</resources>
