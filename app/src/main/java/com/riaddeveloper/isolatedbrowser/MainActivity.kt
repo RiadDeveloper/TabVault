@@ -102,6 +102,7 @@ class MainActivity : Activity() {
         findViewById<TextView>(R.id.btnNewTab).setOnClickListener { promptNewTab() }
         findViewById<TextView>(R.id.btnScripts).setOnClickListener { showScripts() }
         findViewById<TextView>(R.id.btnSettings).setOnClickListener { showSettings() }
+        findViewById<TextView>(R.id.btnMenu).setOnClickListener { showMenu() }
 
         addressBar.setOnEditorActionListener { _, actionId, event ->
             val go = actionId == EditorInfo.IME_ACTION_GO ||
@@ -458,6 +459,140 @@ class MainActivity : Activity() {
         overlay.animate().alpha(1f).translationY(0f).setDuration(220).start()
     }
 
+    // ------------------------------------------------------------ advanced
+    private fun jsonList(key: String): JSONArray {
+        val raw = getSharedPreferences(PREFS, MODE_PRIVATE).getString(key, "[]")
+        return runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
+    }
+
+    private fun recordHistory(title: String, url: String) {
+        val history = jsonList(KEY_HISTORY)
+        if (history.length() > 0 &&
+            history.optJSONObject(0)?.optString("url") == url) return
+        val next = JSONArray()
+        next.put(JSONObject().put("title", title).put("url", url)
+            .put("time", System.currentTimeMillis()))
+        for (i in 0 until minOf(history.length(), 199)) next.put(history.get(i))
+        setPref(KEY_HISTORY, next.toString())
+    }
+
+    private fun showMenu() {
+        val tab = currentTab ?: return
+        val items = arrayOf(
+            "Bookmark this page", "Bookmarks", "History", "Find in page",
+            "Reader mode", "Translate page", "Share page", "Copy link",
+            "Desktop site: " + if (prefBool("desktop", false)) "on" else "off",
+            "Clear this tab's data", "Settings"
+        )
+        AlertDialog.Builder(this)
+            .setTitle(displayName(tab))
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> addBookmark(tab)
+                    1 -> showSavedList("Bookmarks", KEY_BOOKMARKS)
+                    2 -> showSavedList("History", KEY_HISTORY)
+                    3 -> findInPage()
+                    4 -> readerMode()
+                    5 -> currentTab?.let {
+                        loadInTab(it, "https://translate.google.com/translate?sl=auto&tl=bn&u=" +
+                            URLEncoder.encode(it.url, "UTF-8"))
+                    }
+                    6 -> sharePage(tab)
+                    7 -> copyLink(tab)
+                    8 -> {
+                        setPref("desktop", !prefBool("desktop", false))
+                        tab.webView?.let { applySettings(it); it.reload() }
+                    }
+                    9 -> clearTabData(tab)
+                    10 -> showSettings()
+                }
+            }
+            .show()
+    }
+
+    private fun addBookmark(tab: BrowserTab) {
+        val bookmarks = jsonList(KEY_BOOKMARKS)
+        bookmarks.put(JSONObject().put("title", displayName(tab)).put("url", tab.url))
+        setPref(KEY_BOOKMARKS, bookmarks.toString())
+        Toast.makeText(this, "Bookmarked", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showSavedList(title: String, key: String) {
+        val items = jsonList(key)
+        if (items.length() == 0) {
+            Toast.makeText(this, "Nothing here yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = Array(items.length()) { i ->
+            val item = items.optJSONObject(i)
+            (item?.optString("title")?.ifBlank { "Page" } ?: "Page") +
+                "\n" + (item?.optString("url") ?: "")
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setItems(labels) { _, which ->
+                val url = items.optJSONObject(which)?.optString("url") ?: return@setItems
+                currentTab?.let { loadInTab(it, url) }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun findInPage() {
+        val input = EditText(this).apply { hint = "Find text"; setSingleLine(true) }
+        AlertDialog.Builder(this)
+            .setTitle("Find in page")
+            .setView(input)
+            .setPositiveButton("Find") { _, _ ->
+                currentTab?.webView?.findAllAsync(input.text.toString())
+            }
+            .setNeutralButton("Next") { _, _ -> currentTab?.webView?.findNext(true) }
+            .setNegativeButton("Close") { _, _ -> currentTab?.webView?.clearMatches() }
+            .show()
+    }
+
+    private fun readerMode() {
+        currentTab?.webView?.evaluateJavascript(
+            "(function(){var t=document.body.innerText;" +
+                "document.body.innerHTML='<div style=\"max-width:680px;margin:auto;" +
+                "padding:24px;font-family:serif;font-size:18px;line-height:1.7;" +
+                "white-space:pre-wrap\">'+t.replace(/</g,'&lt;')+'</div>';" +
+                "document.body.style.background='#111317';" +
+                "document.body.style.color='#F2F4F6';})();", null)
+    }
+
+    private fun sharePage(tab: BrowserTab) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, displayName(tab))
+            putExtra(Intent.EXTRA_TEXT, tab.url)
+        }
+        runCatching { startActivity(Intent.createChooser(intent, "Share page")) }
+    }
+
+    private fun copyLink(tab: BrowserTab) {
+        val clipboard = getSystemService(android.content.ClipboardManager::class.java)
+        clipboard.setPrimaryClip(
+            android.content.ClipData.newPlainText("link", tab.url))
+        Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun clearTabData(tab: BrowserTab) {
+        tab.webView?.apply {
+            clearCache(true)
+            clearHistory()
+            clearFormData()
+        }
+        if (isolationSupported) {
+            runCatching {
+                ProfileStore.getInstance().getProfile(tab.profileName)
+                    ?.cookieManager?.removeAllCookies(null)
+            }
+        }
+        Toast.makeText(this, "This tab's data cleared", Toast.LENGTH_SHORT).show()
+        tab.webView?.reload()
+    }
+
     // ------------------------------------------------------------- settings
     private fun prefBool(key: String, def: Boolean): Boolean =
         getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(key, def)
@@ -482,6 +617,20 @@ class MainActivity : Activity() {
             !prefBool("autoplay", true)
         webView.settings.setSupportMultipleWindows(!prefBool("block_popups", false))
         webView.settings.textZoom = prefString("text_zoom", "100").toIntOrNull() ?: 100
+        webView.settings.safeBrowsingEnabled = prefBool("safe_browsing", true)
+        runCatching {
+            if (isolationSupported) {
+                // profile cookie manager is per tab
+            } else {
+                CookieManager.getInstance().setAcceptThirdPartyCookies(
+                    webView, prefBool("third_party", true))
+            }
+        }
+        if (prefBool("keep_awake", false)) {
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
         if (prefBool("desktop", false)) {
             webView.settings.userAgentString =
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
@@ -571,12 +720,26 @@ class MainActivity : Activity() {
         toggle("Block images", "Faster, less data", "block_images", false)
         toggle("Autoplay media", "Video and audio can start alone", "autoplay", true)
         toggle("Block popups", "Stop sites opening new windows", "block_popups", false)
+        toggle("Third-party cookies", "Allow cookies from other sites", "third_party", true)
+        toggle("Safe Browsing", "Warn about dangerous sites", "safe_browsing", true)
+        toggle("Clear history on exit", "History is wiped when app closes", "clear_history_exit", false)
+        toggle("Keep screen on", "Screen stays awake while browsing", "keep_awake", false)
         choice("Search engine", "search_engine",
             listOf("Google", "DuckDuckGo", "Bing"), "Google")
         choice("Text size %", "text_zoom",
             listOf("80", "90", "100", "110", "125", "150"), "100")
         choice("Download connections", "dl_connections",
             listOf("1", "2", "4", "8"), "4")
+        list.addView(TextView(this).apply {
+            text = "Clear browsing history"
+            textSize = 15f
+            setTextColor(0xFFFF5252.toInt())
+            setPadding(dp(4), dp(14), dp(4), dp(14))
+            setOnClickListener {
+                setPref(KEY_HISTORY, "[]")
+                Toast.makeText(this@MainActivity, "History cleared", Toast.LENGTH_SHORT).show()
+            }
+        })
         list.addView(TextView(this).apply {
             text = "TabVault  •  Developed by Riad Developer"
             textSize = 13f
@@ -888,6 +1051,7 @@ class MainActivity : Activity() {
             override fun onPageFinished(view: WebView, url: String) {
                 tab.url = url
                 runScripts(view, url)
+                if (url.startsWith("http")) recordHistory(tab.title, url)
                 if (tab == currentTab) showCurrentUrl()
                 saveTabs()
             }
@@ -1271,6 +1435,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (prefBool("clear_history_exit", false)) setPref(KEY_HISTORY, "[]")
         saveTabs()
         tabs.forEach { it.webView?.destroy() }
         super.onDestroy()
@@ -1286,5 +1451,7 @@ class MainActivity : Activity() {
         private const val REQUEST_NOTIF = 1004
         private const val KEY_SCRIPTS = "scripts"
         private const val REQUEST_EXT = 1005
+        private const val KEY_HISTORY = "history"
+        private const val KEY_BOOKMARKS = "bookmarks"
     }
 }

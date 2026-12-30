@@ -33,13 +33,18 @@ Voice (microphone), camera, location and notifications work: when a
 site asks, TabVault asks Android for the permission and passes the
 answer to the page.
 
-## Scripts instead of Chrome extensions
+## Extensions and scripts
 
-Real Chrome extensions (`.crx`) cannot run inside Android WebView —
-that is an Android limit, not an app choice. The working alternative is
-built in: **userscripts**. Tap **Ext**, add your JavaScript, choose
-which sites it runs on (`*` for every site), and it runs on matching
-pages, Tampermonkey style, with `GM_addStyle` and `GM_log` helpers.
+Turn on **Developer mode** in Settings, then tap **Ext** and load an
+extension file (`.zip` or `.crx`). TabVault reads its `manifest.json`
+and runs its **content scripts** on matching sites.
+
+Honest limit: real Chrome extensions cannot fully run inside Android
+WebView. Content scripts work; background pages, popups and `chrome.*`
+APIs do not. That is an Android limit, not an app choice.
+
+You can also add **userscripts** directly: your JavaScript runs on
+matching pages, Tampermonkey style, with `GM_addStyle` and `GM_log`.
 
 ## Requirements
 
@@ -59,7 +64,12 @@ pages, Tampermonkey style, with `GM_addStyle` and `GM_log` helpers.
 - Voice, camera, location and notification permissions
 - Userscripts (extension-style JavaScript per site)
 - Google sign-in per tab, a different Google account in each tab
-- File upload and downloads, tabs survive app restart
+- Fast parallel downloads with resume, file upload, tabs survive restart
+- Settings: developer mode, desktop site, JavaScript, block images,
+  autoplay, popups, search engine, text size, download connections,
+  third-party cookies, Safe Browsing, clear history, keep screen on
+- Bookmarks, history, find in page, reader mode, translate, share,
+  copy link, clear one tab's data
 - Very small: no AppCompat, no Material, just androidx.webkit
 
 ## Build
@@ -71,3 +81,5 @@ Open the project in Android Studio and run, or from a terminal:
 ```
 
 APK: `app/build/outputs/apk/debug/app-debug.apk`
+
+Developed by **Riad Developer**.
