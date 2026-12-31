@@ -795,13 +795,13 @@ class MainActivity : Activity() {
                 }
             })
             val deleteBtn = VaultTheme.actionButton(this, "Delete Forever", danger = true) {
-                if (input.text.toString().trim() == "DELETE") {
+                if (input.text.toString().trim().equals("DELETE", ignoreCase = true)) {
                     dialog.dismiss()
                     val at = tabs.indexOf(tab)
                     if (at >= 0) closeTab(at)
                 } else {
                     input.shakeError()
-                    Toast.makeText(this, "Please type DELETE in capitals", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Please type DELETE to confirm", Toast.LENGTH_SHORT).show()
                 }
             }.apply {
                 alpha = 0.45f
@@ -811,7 +811,7 @@ class MainActivity : Activity() {
                 override fun beforeTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
                 override fun onTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
                 override fun afterTextChanged(e: Editable?) {
-                    val ok = e?.toString()?.trim() == "DELETE"
+                    val ok = e?.toString()?.trim()?.equals("DELETE", ignoreCase = true) == true
                     deleteBtn.alpha = if (ok) 1f else 0.45f
                 }
             })
@@ -1346,6 +1346,9 @@ class MainActivity : Activity() {
                 container.addView(r)
             }
 
+            menuRow("🧩", "Extensions", loadExtensions().length().let { if (it > 0) "$it" else "" }) {
+                showExtensions()
+            }
             menuRow("📑", "Bookmarks", "${jsonList(KEY_BOOKMARKS).length()}") { showBookmarksManager() }
             menuRow(
                 "👤", "Google Accounts",
@@ -2671,6 +2674,223 @@ class MainActivity : Activity() {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_SCRIPTS, array.toString()).apply()
     }
 
+    // -------------------------------------------------- Chrome extensions
+
+    private fun loadExtensions(): JSONArray {
+        val raw = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_EXTENSIONS, "[]")
+        return runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
+    }
+
+    private fun saveExtensions(array: JSONArray) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putString(KEY_EXTENSIONS, array.toString()).apply()
+    }
+
+    /**
+     * Chrome-style extension manager: cards with name, version, description,
+     * on/off switch and Remove, plus add-from-file. Content scripts really
+     * run on matching pages; background pages, popups and chrome.* APIs
+     * cannot run inside a WebView, and the screen says so plainly.
+     */
+    private fun showExtensions() {
+        VaultTheme.showBottomSheet(
+            this,
+            title = "Extensions",
+            subtitle = "Add any Chrome extension (.zip / .crx). Content scripts run on pages."
+        ) { container, dialog ->
+            val devRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(10) }
+            }
+            devRow.addView(TextView(this).apply {
+                text = "Developer mode"
+                setTextColor(VaultTheme.TEXT)
+                textSize = 14f
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            devRow.addView(CheckBox(this).apply {
+                isChecked = prefBool("dev_mode", true)
+                setOnCheckedChangeListener { _, c -> setPref("dev_mode", c) }
+            })
+            container.addView(devRow)
+
+            container.addView(
+                VaultTheme.actionButton(this, "＋  Add extension from file", primary = true) {
+                    dialog.dismiss(); pickExtensionFile()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(12) }
+                }
+            )
+
+            val extensions = loadExtensions()
+            if (extensions.length() == 0) {
+                container.addView(TextView(this).apply {
+                    text = "No extensions yet.\n\n" +
+                        "Tap \"Add extension from file\" and pick a Chrome extension " +
+                        ".zip or .crx file. It will appear here like in Chrome, " +
+                        "with an on/off switch and Remove."
+                    setTextColor(VaultTheme.TEXT_DIM)
+                    textSize = 13.5f
+                    setPadding(0, dp(8), 0, dp(8))
+                })
+            }
+
+            for (i in 0 until extensions.length()) {
+                val item = extensions.optJSONObject(i) ?: continue
+                val enabled = item.optBoolean("enabled", true)
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = VaultTheme.rippleRoundedBg(
+                        this@MainActivity, VaultTheme.SURFACE_LIGHT, 14, VaultTheme.BORDER, 1
+                    )
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(10) }
+                    alpha = if (enabled) 1f else 0.55f
+                }
+                val head = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                // Letter avatar, like Chrome's extension icon slot.
+                head.addView(TextView(this).apply {
+                    text = item.optString("name", "E").take(1).uppercase()
+                    textSize = 18f
+                    gravity = Gravity.CENTER
+                    setTextColor(VaultTheme.TEXT)
+                    background = VaultTheme.roundedBg(
+                        this@MainActivity, VaultTheme.SURFACE_ELEVATED, 10,
+                        VaultTheme.accentColor(), 1
+                    )
+                    val sz = dp(42)
+                    layoutParams = LinearLayout.LayoutParams(sz, sz).apply { marginEnd = dp(12) }
+                })
+                val texts = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                texts.addView(TextView(this).apply {
+                    text = item.optString("name", "Extension")
+                    textSize = 15f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(VaultTheme.TEXT)
+                })
+                texts.addView(TextView(this).apply {
+                    val version = item.optString("version", "")
+                    val match = item.optString("match", "*")
+                    text = (if (version.isNotBlank()) "Version $version  •  " else "") +
+                        if (match == "*") "All sites" else match
+                    textSize = 12f
+                    setTextColor(VaultTheme.TEXT_DIM)
+                })
+                head.addView(texts)
+                head.addView(CheckBox(this).apply {
+                    isChecked = enabled
+                    setOnCheckedChangeListener { _, checked ->
+                        item.put("enabled", checked)
+                        extensions.put(i, item)
+                        saveExtensions(extensions)
+                        card.alpha = if (checked) 1f else 0.55f
+                        currentTab?.webView?.reload()
+                    }
+                })
+                card.addView(head)
+
+                val description = item.optString("description", "")
+                if (description.isNotBlank() && !description.startsWith("__MSG_")) {
+                    card.addView(TextView(this).apply {
+                        text = description
+                        textSize = 12.5f
+                        setTextColor(VaultTheme.TEXT_DIM)
+                        setPadding(0, dp(8), 0, 0)
+                    })
+                }
+
+                val actions = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, dp(10), 0, 0)
+                }
+                actions.addView(VaultTheme.actionButton(this, "Details") {
+                    dialog.dismiss(); showExtensionDetails(item)
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        .apply { marginEnd = dp(8) }
+                })
+                actions.addView(VaultTheme.actionButton(this, "Remove", danger = true) {
+                    val next = JSONArray()
+                    for (j in 0 until extensions.length()) {
+                        if (j != i) next.put(extensions.get(j))
+                    }
+                    saveExtensions(next)
+                    Toast.makeText(
+                        this, "${item.optString("name", "Extension")} removed",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    dialog.dismiss()
+                    currentTab?.webView?.reload()
+                    showExtensions()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                card.addView(actions)
+                container.addView(card)
+            }
+
+            container.addView(TextView(this).apply {
+                text = "Honest limit: Android WebView can run an extension's content " +
+                    "scripts and styles, but not its background page, popup, or " +
+                    "chrome.* APIs. Extensions built on content scripts work; " +
+                    "others will only partly work."
+                setTextColor(VaultTheme.TEXT_DIM)
+                textSize = 12f
+                setPadding(0, dp(6), 0, dp(4))
+            })
+        }
+    }
+
+    private fun showExtensionDetails(item: JSONObject) {
+        VaultTheme.showCenterDialog(
+            this,
+            title = item.optString("name", "Extension"),
+            subtitle = "Version ${item.optString("version", "-")}"
+        ) { container, dialog ->
+            val lines = buildString {
+                val description = item.optString("description", "")
+                if (description.isNotBlank() && !description.startsWith("__MSG_")) {
+                    append(description).append("\n\n")
+                }
+                append("Runs on: ")
+                append(if (item.optString("match", "*") == "*") "all sites" else item.optString("match"))
+                append("\nStatus: ")
+                append(if (item.optBoolean("enabled", true)) "On" else "Off")
+                append("\nContent script: ")
+                append(item.optString("code").length / 1024).append(" KB")
+                if (item.optString("css").isNotBlank()) {
+                    append("\nStyles: ").append(item.optString("css").length / 1024).append(" KB")
+                }
+            }
+            container.addView(TextView(this).apply {
+                text = lines
+                setTextColor(VaultTheme.TEXT)
+                textSize = 13.5f
+                setPadding(0, 0, 0, dp(12))
+            })
+            container.addView(VaultTheme.actionButton(this, "Close", primary = true) {
+                dialog.dismiss(); showExtensions()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            })
+        }
+    }
+
     private fun showScripts() {
         VaultTheme.showBottomSheet(
             this,
@@ -2790,7 +3010,8 @@ class MainActivity : Activity() {
     private fun importExtension(uri: Uri) {
         Thread {
             val result = runCatching {
-                val bytes = contentResolver.openInputStream(uri)?.readBytes() ?: error("Could not read file")
+                val bytes = contentResolver.openInputStream(uri)?.readBytes()
+                    ?: error("Could not read file")
                 var offset = 0
                 for (i in 0 until bytes.size - 3) {
                     if (bytes[i] == 'P'.code.toByte() && bytes[i + 1] == 'K'.code.toByte()) {
@@ -2801,7 +3022,10 @@ class MainActivity : Activity() {
                 ZipInputStream(ByteArrayInputStream(bytes, offset, bytes.size - offset)).use { zip ->
                     var entry = zip.nextEntry
                     while (entry != null) {
-                        if (!entry.isDirectory && (entry.name.endsWith(".json") || entry.name.endsWith(".js"))) {
+                        if (!entry.isDirectory &&
+                            (entry.name.endsWith(".json") || entry.name.endsWith(".js") ||
+                                entry.name.endsWith(".css"))
+                        ) {
                             files[entry.name] = zip.readBytes().toString(Charsets.UTF_8)
                         }
                         entry = zip.nextEntry
@@ -2809,45 +3033,80 @@ class MainActivity : Activity() {
                 }
                 val manifestText = files["manifest.json"]
                     ?: files.entries.firstOrNull { it.key.endsWith("manifest.json") }?.value
-                    ?: error("No manifest.json in this file")
+                    ?: error("No manifest.json in this file, not a Chrome extension")
                 val manifest = JSONObject(manifestText)
-                val extName = manifest.optString("name", "Extension")
-                val scripts = loadScripts()
-                var added = 0
+                fun clean(value: String, fallback: String): String =
+                    if (value.isBlank() || value.startsWith("__MSG_")) fallback else value
+                val extName = clean(manifest.optString("name"), "Extension")
+                val extVersion = manifest.optString("version", "")
+                val extDescription = clean(manifest.optString("description"), "")
+
+                fun fileText(path: String): String? = files[path]
+                    ?: files.entries.firstOrNull { it.key.endsWith("/$path") }?.value
+
+                val code = StringBuilder()
+                val css = StringBuilder()
+                var match = "*"
                 val contentScripts = manifest.optJSONArray("content_scripts")
                 if (contentScripts != null) {
                     for (i in 0 until contentScripts.length()) {
                         val cs = contentScripts.optJSONObject(i) ?: continue
                         val matches = cs.optJSONArray("matches")
-                        var match = "*"
-                        if (matches != null && matches.length() > 0) {
-                            match = matches.optString(0).substringAfter("://").substringBefore("/")
-                                .removePrefix("*.").removePrefix("*").ifBlank { "*" }
+                        if (matches != null && matches.length() > 0 && match == "*") {
+                            match = matches.optString(0).substringAfter("://")
+                                .substringBefore("/").removePrefix("*.")
+                                .removePrefix("*").ifBlank { "*" }
                         }
-                        val jsFiles = cs.optJSONArray("js") ?: continue
-                        val code = StringBuilder()
-                        for (j in 0 until jsFiles.length()) {
-                            val path = jsFiles.optString(j)
-                            files[path]?.let { code.append(it).append("\n") }
-                                ?: files.entries.firstOrNull { it.key.endsWith("/$path") || it.key == path }
-                                    ?.value?.let { code.append(it).append("\n") }
+                        val jsFiles = cs.optJSONArray("js")
+                        if (jsFiles != null) {
+                            for (j in 0 until jsFiles.length()) {
+                                fileText(jsFiles.optString(j))
+                                    ?.let { code.append(it).append("\n") }
+                            }
                         }
-                        if (code.isNotBlank()) {
-                            scripts.put(
-                                JSONObject().put("name", "$extName (content script)").put("match", match)
-                                    .put("code", code.toString()).put("enabled", true)
-                            )
-                            added++
+                        val cssFiles = cs.optJSONArray("css")
+                        if (cssFiles != null) {
+                            for (j in 0 until cssFiles.length()) {
+                                fileText(cssFiles.optString(j))
+                                    ?.let { css.append(it).append("\n") }
+                            }
                         }
                     }
                 }
-                if (added == 0) error("No content scripts found in $extName")
-                saveScripts(scripts)
-                "$extName: $added content script(s) added"
+                if (code.isBlank() && css.isBlank()) {
+                    error("$extName has no content scripts, so WebView cannot run it")
+                }
+                val extensions = loadExtensions()
+                // Re-adding the same extension replaces the old copy.
+                val next = JSONArray()
+                for (i in 0 until extensions.length()) {
+                    val old = extensions.optJSONObject(i) ?: continue
+                    if (!old.optString("name").equals(extName, true)) next.put(old)
+                }
+                next.put(
+                    JSONObject()
+                        .put("name", extName)
+                        .put("version", extVersion)
+                        .put("description", extDescription)
+                        .put("match", match)
+                        .put("code", code.toString())
+                        .put("css", css.toString())
+                        .put("enabled", true)
+                        .put("added", System.currentTimeMillis())
+                )
+                saveExtensions(next)
+                "$extName added. It runs on " +
+                    if (match == "*") "all sites." else "$match."
             }
             runOnUiThread {
-                Toast.makeText(this, result.getOrElse { it.message ?: "Import failed" }, Toast.LENGTH_LONG).show()
-                if (result.isSuccess) currentTab?.webView?.reload()
+                Toast.makeText(
+                    this, result.getOrElse { it.message ?: "Import failed" },
+                    Toast.LENGTH_LONG
+                ).show()
+                if (result.isSuccess) {
+                    currentTab?.webView?.reload()
+                    showExtensions()
+                }
             }
         }.start()
     }
@@ -2925,6 +3184,32 @@ class MainActivity : Activity() {
                 "window.GM_log=function(m){console.log(m);};" +
                 code + "}catch(e){console.error(e);}})();"
             view.evaluateJavascript(wrapped, null)
+        }
+        // Enabled Chrome extensions: content script + styles on matching pages.
+        if (url.startsWith("http")) {
+            val extensions = loadExtensions()
+            for (i in 0 until extensions.length()) {
+                val item = extensions.optJSONObject(i) ?: continue
+                if (!item.optBoolean("enabled", true)) continue
+                val match = item.optString("match", "*")
+                if (match != "*" && !url.contains(match, ignoreCase = true)) continue
+                val css = item.optString("css", "")
+                if (css.isNotBlank()) {
+                    view.evaluateJavascript(
+                        "(function(){var s=document.createElement('style');" +
+                            "s.textContent=${JSONObject.quote(css)};" +
+                            "(document.head||document.documentElement).appendChild(s);})();",
+                        null
+                    )
+                }
+                val code = item.optString("code", "")
+                if (code.isNotBlank()) {
+                    view.evaluateJavascript(
+                        "(function(){try{" + code + "}catch(e){console.error(e);}})();",
+                        null
+                    )
+                }
+            }
         }
     }
 
@@ -3535,6 +3820,7 @@ class MainActivity : Activity() {
         private const val KEY_TABS = "tabs"
         private const val KEY_CURRENT = "current"
         private const val KEY_SCRIPTS = "scripts"
+        private const val KEY_EXTENSIONS = "extensions"
         private const val KEY_HISTORY = "history"
         private const val KEY_BOOKMARKS = "bookmarks"
         private const val KEY_SPEED_DIAL = "speed_dial"

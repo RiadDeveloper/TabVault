@@ -11,8 +11,8 @@ android {
         applicationId = "com.riaddeveloper.isolatedbrowser"
         minSdk = 24
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.0.4"
+        versionCode = 9
+        versionName = "1.0.5"
     }
 
     buildTypes {
