@@ -11,8 +11,8 @@ android {
         applicationId = "com.riaddeveloper.isolatedbrowser"
         minSdk = 24
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.0.2"
+        versionCode = 6
+        versionName = "2.0.0"
     }
 
     buildTypes {
@@ -37,4 +37,6 @@ android {
 dependencies {
     // Multi-profile WebView: each tab gets its own cookie/storage profile.
     implementation("androidx.webkit:webkit:1.14.0")
+    // Lightweight QR code matrix generator for URL sharing.
+    implementation("com.google.zxing:core:3.5.3")
 }
