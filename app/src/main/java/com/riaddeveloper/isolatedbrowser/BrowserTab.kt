@@ -24,6 +24,9 @@ class BrowserTab(
     var isSuspended: Boolean = false,
     var userAgentMode: String = "Default",
     var customCss: String = "",
+    // True for the Google Accounts vault tab. Its profile is kept forever,
+    // closing the tab must not delete the saved Google logins.
+    val isVaultTab: Boolean = false,
     var lastActiveAt: Long = System.currentTimeMillis()
 ) {
     var webView: WebView? = null

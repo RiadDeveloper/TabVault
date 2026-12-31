@@ -32,6 +32,7 @@ import android.view.inputmethod.InputMethodManager
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -629,6 +630,29 @@ class MainActivity : Activity() {
             container.addView(catScroll)
             container.addView(burnBox)
 
+            // Google accounts saved in the browser vault can ride along.
+            val googleBox = CheckBox(this).apply {
+                text = "👤 Use my Google accounts in this tab"
+                setTextColor(VaultTheme.TEXT)
+                textSize = 13.5f
+                isChecked = prefBool("google_new_tabs", true)
+                setPadding(0, dp(4), 0, dp(4))
+            }
+            if (AccountVault.hasGoogleAccounts(this)) container.addView(googleBox)
+
+            // Tick to carry this site's login into the new tab.
+            val fromTab = currentTab
+            val fromHost = fromTab?.url?.let { runCatching { Uri.parse(it).host }.getOrNull() }
+            val shareBox = CheckBox(this).apply {
+                text = "✓ Share this site's login ($fromHost) with the new tab"
+                setTextColor(VaultTheme.TEXT)
+                textSize = 13.5f
+                setPadding(0, dp(4), 0, dp(8))
+            }
+            if (fromTab != null && !fromHost.isNullOrBlank() && fromTab.url.startsWith("http")) {
+                container.addView(shareBox)
+            }
+
             val btnRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, dp(10), 0, 0)
@@ -640,11 +664,16 @@ class MainActivity : Activity() {
             })
             btnRow.addView(VaultTheme.actionButton(this, "Create Tab", primary = true) {
                 dialog.dismiss()
+                val shareSite = shareBox.isChecked && fromTab != null &&
+                    fromTab.url.startsWith("http")
                 newTab(
+                    url = if (shareSite) fromTab!!.url else BrowserTab.HOME_URL,
                     name = nameInput.text.toString().trim(),
                     colorTag = selectedColor,
                     category = selectedCat,
-                    burnAfterClose = burnBox.isChecked
+                    burnAfterClose = burnBox.isChecked,
+                    shareGoogle = googleBox.isChecked && AccountVault.hasGoogleAccounts(this),
+                    shareSiteFrom = if (shareSite) fromTab else null
                 )
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -796,7 +825,9 @@ class MainActivity : Activity() {
         name: String = "",
         colorTag: Int = 0,
         category: String = "General",
-        burnAfterClose: Boolean = false
+        burnAfterClose: Boolean = false,
+        shareGoogle: Boolean = false,
+        shareSiteFrom: BrowserTab? = null
     ) {
         if (!isolationSupported && tabs.isNotEmpty()) {
             showIsolationWarning()
@@ -810,6 +841,22 @@ class MainActivity : Activity() {
             category = category,
             isBurnAfterClose = burnAfterClose
         )
+        // Hand the vault Google session and/or the shared site login to the
+        // new tab's own profile before anything loads, so it opens logged in.
+        // Without the ticks the tab stays fully isolated, as before.
+        if (isolationSupported && (shareGoogle || shareSiteFrom != null)) {
+            runCatching {
+                val target = ProfileStore.getInstance()
+                    .getOrCreateProfile(tab.profileName).cookieManager
+                target.setAcceptCookie(true)
+                if (shareGoogle) AccountVault.injectGoogleSession(this, target)
+                if (shareSiteFrom != null) {
+                    val from = ProfileStore.getInstance()
+                        .getProfile(shareSiteFrom.profileName)?.cookieManager
+                    if (from != null) CookieShare.copySiteLogin(from, target, shareSiteFrom.url)
+                }
+            }
+        }
         tabs.add(tab)
         selectTab(tabs.lastIndex)
         saveTabs()
@@ -885,7 +932,9 @@ class MainActivity : Activity() {
         tab.webView = null
         DevToolsManager.clearTab(tab.profileName)
 
-        if (isolationSupported && tabs.none { it.profileName == tab.profileName }) {
+        if (isolationSupported && !tab.isVaultTab &&
+            tabs.none { it.profileName == tab.profileName }
+        ) {
             runCatching { ProfileStore.getInstance().deleteProfile(tab.profileName) }
         }
 
@@ -1298,6 +1347,14 @@ class MainActivity : Activity() {
             }
 
             menuRow("📑", "Bookmarks", "${jsonList(KEY_BOOKMARKS).length()}") { showBookmarksManager() }
+            menuRow(
+                "👤", "Google Accounts",
+                AccountVault.googleEmails(this).size.let { if (it > 0) "$it saved" else "" }
+            ) { showGoogleAccounts() }
+            menuRow(
+                "🔑", "Passwords",
+                AccountVault.passwords(this).size.let { if (it > 0) "$it saved" else "" }
+            ) { showPasswords() }
             menuRow("🕒", "History", "${jsonList(KEY_HISTORY).length()}") { showHistoryManager() }
             menuRow("⬇", "Downloads", "${FastDownloader.items.size}") { VaultDialogs.showDownloadManagerSheet(this) }
             menuRow("🌐", "Translate Page") {
@@ -1316,6 +1373,410 @@ class MainActivity : Activity() {
             menuRow("⚙", "Settings") { showSettings() }
             menuRow("🧹", "Clear This Tab's Data", danger = true) { clearTabData(tab) }
         }
+    }
+
+    // -------------------------------------------------- Google accounts & passwords
+
+    /** Vault screens ask for the Vault PIN first when one is set. */
+    private fun withVaultUnlocked(action: () -> Unit) {
+        val pin = prefString("app_pin", "")
+        if (pin.length == 4 && !appUnlocked) {
+            VaultDialogs.showPinDialog(
+                this, "Unlock Vault", "Enter your Vault PIN", expectedPin = pin
+            ) {
+                appUnlocked = true
+                action()
+            }
+        } else action()
+    }
+
+    private fun vaultCookieManager(): CookieManager? =
+        if (isolationSupported) {
+            runCatching {
+                ProfileStore.getInstance()
+                    .getOrCreateProfile(AccountVault.GOOGLE_VAULT_PROFILE).cookieManager
+            }.getOrNull()
+        } else null
+
+    private fun openGoogleVaultTab() {
+        val existing = tabs.indexOfFirst { it.isVaultTab }
+        if (existing >= 0) {
+            selectTab(existing)
+            return
+        }
+        val tab = BrowserTab(
+            profileName = AccountVault.GOOGLE_VAULT_PROFILE,
+            name = "Google Accounts",
+            url = "https://accounts.google.com/",
+            isVaultTab = true
+        )
+        tabs.add(tab)
+        selectTab(tabs.lastIndex)
+        Toast.makeText(
+            this,
+            "Log in with every Google account here. They stay saved in the browser.",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
+    /** Read the Google session out of the vault tab into the encrypted vault. */
+    private fun harvestGoogleAccounts(silent: Boolean = false) {
+        val cookies = vaultCookieManager() ?: return
+        val saved = AccountVault.harvestGoogleSession(this, cookies)
+        // Pick up the account emails shown on the Google page, for the list.
+        tabs.firstOrNull { it.isVaultTab }?.webView?.evaluateJavascript(
+            "document.body ? document.body.innerText : ''"
+        ) { raw ->
+            val text = runCatching { org.json.JSONTokener(raw).nextValue() as? String }
+                .getOrNull() ?: ""
+            val emails = Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
+                .findAll(text).map { it.value }.distinct().toList()
+            if (emails.isNotEmpty()) AccountVault.saveGoogleEmails(this, emails)
+        }
+        if (!silent) {
+            Toast.makeText(
+                this,
+                if (saved > 0) "Google accounts saved in the encrypted vault"
+                else "No Google login found yet. Log in first, then save.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun showGoogleAccounts() {
+        withVaultUnlocked {
+            VaultTheme.showBottomSheet(
+                this,
+                title = "Google Accounts",
+                subtitle = "Saved in the browser, given to new tabs. Encrypted on this phone."
+            ) { container, dialog ->
+                val emails = AccountVault.googleEmails(this)
+                val has = AccountVault.hasGoogleAccounts(this)
+                container.addView(TextView(this).apply {
+                    text = when {
+                        emails.isNotEmpty() -> emails.joinToString("\n") { "👤  $it" }
+                        has -> "👤  Google account saved"
+                        else -> "No Google account saved yet.\n" +
+                            "Open the vault tab, log in with all your Google accounts " +
+                            "(use \"Use another account\" for more), then come back here."
+                    }
+                    setTextColor(VaultTheme.TEXT)
+                    textSize = 14f
+                    setPadding(0, 0, 0, dp(12))
+                })
+
+                val autoBox = CheckBox(this).apply {
+                    text = "Give my Google accounts to every new tab"
+                    setTextColor(VaultTheme.TEXT)
+                    textSize = 13.5f
+                    isChecked = prefBool("google_new_tabs", true)
+                    setOnCheckedChangeListener { _, checked ->
+                        setPref("google_new_tabs", checked)
+                    }
+                }
+                container.addView(autoBox)
+
+                fun row(label: String, primary: Boolean = false, danger: Boolean = false, onClick: () -> Unit) {
+                    container.addView(
+                        VaultTheme.actionButton(this, label, primary = primary, danger = danger) {
+                            dialog.dismiss(); onClick()
+                        }.apply {
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply { topMargin = dp(8) }
+                        }
+                    )
+                }
+
+                row("Add / manage Google accounts", primary = true) { openGoogleVaultTab() }
+                row("Save accounts from vault tab") { harvestGoogleAccounts() }
+                if (has) {
+                    row("Use in current tab") {
+                        val tab = currentTab
+                        if (tab != null && isolationSupported) {
+                            runCatching {
+                                val target = ProfileStore.getInstance()
+                                    .getOrCreateProfile(tab.profileName).cookieManager
+                                AccountVault.injectGoogleSession(this, target)
+                            }
+                            tab.webView?.reload()
+                            Toast.makeText(this, "Google accounts added to this tab", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    row("Remove saved Google accounts", danger = true) {
+                        AccountVault.clearGoogleAccounts(this)
+                        vaultCookieManager()?.removeAllCookies(null)
+                        Toast.makeText(this, "Saved Google accounts removed", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showPasswords() {
+        withVaultUnlocked {
+            VaultTheme.showBottomSheet(
+                this,
+                title = "Passwords",
+                subtitle = "Saved encrypted on this phone, filled for you on login pages."
+            ) { container, dialog ->
+                val saveBox = CheckBox(this).apply {
+                    text = "Offer to save passwords"
+                    setTextColor(VaultTheme.TEXT)
+                    textSize = 13.5f
+                    isChecked = prefBool("save_passwords", true)
+                    setOnCheckedChangeListener { _, c -> setPref("save_passwords", c) }
+                }
+                val fillBox = CheckBox(this).apply {
+                    text = "Autofill saved passwords"
+                    setTextColor(VaultTheme.TEXT)
+                    textSize = 13.5f
+                    isChecked = prefBool("autofill_passwords", true)
+                    setOnCheckedChangeListener { _, c -> setPref("autofill_passwords", c) }
+                }
+                container.addView(saveBox)
+                container.addView(fillBox)
+
+                val entries = AccountVault.passwords(this)
+                if (entries.isEmpty()) {
+                    container.addView(TextView(this).apply {
+                        text = "No password saved yet. Log in on a website and TabVault will ask to save it."
+                        setTextColor(VaultTheme.TEXT_DIM)
+                        textSize = 13.5f
+                        setPadding(0, dp(10), 0, dp(4))
+                    })
+                }
+                for (entry in entries) {
+                    val r = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = VaultTheme.rippleRoundedBg(
+                            this@MainActivity, VaultTheme.SURFACE_LIGHT, 12, VaultTheme.BORDER, 1
+                        )
+                        setPadding(dp(14), dp(10), dp(14), dp(10))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(8) }
+                        setOnClickListener { dialog.dismiss(); showPasswordEntry(entry) }
+                    }
+                    r.addView(TextView(this).apply {
+                        text = "🔑  ${entry.host}"
+                        setTextColor(VaultTheme.TEXT)
+                        textSize = 14.5f
+                    })
+                    r.addView(TextView(this).apply {
+                        text = entry.username.ifBlank { "(no username)" }
+                        setTextColor(VaultTheme.TEXT_DIM)
+                        textSize = 12.5f
+                    })
+                    container.addView(r)
+                }
+
+                container.addView(
+                    VaultTheme.actionButton(this, "Add password manually", primary = true) {
+                        dialog.dismiss(); addPasswordManually()
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(12) }
+                    }
+                )
+            }
+        }
+    }
+
+    private fun showPasswordEntry(entry: AccountVault.PasswordEntry) {
+        VaultTheme.showCenterDialog(
+            this, title = entry.host, subtitle = entry.username.ifBlank { "Saved password" }
+        ) { container, dialog ->
+            container.addView(TextView(this).apply {
+                text = entry.password
+                setTextColor(VaultTheme.TEXT)
+                textSize = 16f
+                typeface = Typeface.MONOSPACE
+                setPadding(0, 0, 0, dp(12))
+            })
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(VaultTheme.actionButton(this, "Copy") {
+                val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("password", entry.password))
+                Toast.makeText(this, "Password copied", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginEnd = dp(8) }
+            })
+            row.addView(VaultTheme.actionButton(this, "Delete", danger = true) {
+                AccountVault.deletePassword(this, entry.host, entry.username)
+                Toast.makeText(this, "Password deleted", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            container.addView(row)
+        }
+    }
+
+    private fun addPasswordManually() {
+        VaultTheme.showCenterDialog(
+            this, title = "Add Password", subtitle = "Stored encrypted in the vault"
+        ) { container, dialog ->
+            val site = VaultTheme.styledInput(this, "Website, e.g. facebook.com").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+            }
+            val user = VaultTheme.styledInput(this, "Username or email").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+            }
+            val pass = VaultTheme.styledInput(this, "Password")
+            container.addView(site); container.addView(user); container.addView(pass)
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(12), 0, 0)
+            }
+            row.addView(VaultTheme.actionButton(this, "Cancel") { dialog.dismiss() }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginEnd = dp(8) }
+            })
+            row.addView(VaultTheme.actionButton(this, "Save", primary = true) {
+                val host = site.text.toString().trim()
+                    .removePrefix("https://").removePrefix("http://")
+                    .substringBefore('/').removePrefix("www.")
+                if (host.isBlank() || pass.text.isEmpty()) {
+                    Toast.makeText(this, "Website and password are needed", Toast.LENGTH_SHORT).show()
+                } else {
+                    AccountVault.savePassword(
+                        this,
+                        AccountVault.PasswordEntry(host, user.text.toString().trim(), pass.text.toString())
+                    )
+                    Toast.makeText(this, "Password saved", Toast.LENGTH_SHORT).show()
+                    dialog.dismiss()
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            container.addView(row)
+        }
+    }
+
+    /** Called from the page when a login form is submitted. */
+    inner class PasswordBridge {
+        @JavascriptInterface
+        fun onLogin(host: String, username: String, password: String) {
+            if (host.isBlank() || password.isBlank()) return
+            runOnUiThread { offerSavePassword(host, username, password) }
+        }
+    }
+
+    private fun offerSavePassword(host: String, username: String, password: String) {
+        if (!prefBool("save_passwords", true)) return
+        if (AccountVault.isNeverSaveSite(this, host)) return
+        val existing = AccountVault.passwordFor(this, host)
+        if (existing != null && existing.username == username && existing.password == password) return
+        VaultTheme.showCenterDialog(
+            this,
+            title = "Save password?",
+            subtitle = "$host" + if (username.isNotBlank()) "\n$username" else ""
+        ) { container, dialog ->
+            container.addView(TextView(this).apply {
+                text = "TabVault will keep it encrypted on this phone and fill it next time."
+                setTextColor(VaultTheme.TEXT_DIM)
+                textSize = 13.5f
+                setPadding(0, 0, 0, dp(12))
+            })
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(VaultTheme.actionButton(this, "Never") {
+                AccountVault.addNeverSaveSite(this, host)
+                dialog.dismiss()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginEnd = dp(6) }
+            })
+            row.addView(VaultTheme.actionButton(this, "Not now") { dialog.dismiss() }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginEnd = dp(6) }
+            })
+            row.addView(VaultTheme.actionButton(this, "Save", primary = true) {
+                AccountVault.savePassword(
+                    this, AccountVault.PasswordEntry(host, username, password)
+                )
+                Toast.makeText(this, "Password saved", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            container.addView(row)
+        }
+    }
+
+    /**
+     * Watch login forms: report submits to the vault, and fill a saved
+     * password when this site has one.
+     */
+    private fun injectPasswordScript(view: WebView, url: String) {
+        if (!url.startsWith("http")) return
+        val host = runCatching { Uri.parse(url).host }.getOrNull() ?: return
+        val saved = if (prefBool("autofill_passwords", true)) {
+            AccountVault.passwordFor(this, host.removePrefix("www."))
+                ?: AccountVault.passwordFor(this, host)
+        } else null
+        val fillUser = JSONObject.quote(saved?.username ?: "")
+        val fillPass = JSONObject.quote(saved?.password ?: "")
+        val js = """
+            (function(){
+              if (window.__tabVaultPw) return; window.__tabVaultPw = true;
+              function userField(pw){
+                var form = pw.form || document;
+                var inputs = form.querySelectorAll('input');
+                var found = null;
+                for (var i=0;i<inputs.length;i++){
+                  if (inputs[i] === pw) break;
+                  var t = (inputs[i].type || '').toLowerCase();
+                  if (t==='text'||t==='email'||t==='tel'||t==='') found = inputs[i];
+                }
+                return found;
+              }
+              function report(pw){
+                try {
+                  var u = userField(pw);
+                  if (pw.value) TabVaultPasswords.onLogin(location.hostname, u ? u.value : '', pw.value);
+                } catch(e){}
+              }
+              function hook(){
+                var pws = document.querySelectorAll('input[type=password]');
+                for (var i=0;i<pws.length;i++){
+                  (function(pw){
+                    if (pw.__tvHooked) return; pw.__tvHooked = true;
+                    var form = pw.form;
+                    if (form) form.addEventListener('submit', function(){ report(pw); }, true);
+                    document.addEventListener('click', function(e){
+                      var el = e.target;
+                      if (el && (el.type==='submit' || (el.tagName==='BUTTON'))) report(pw);
+                    }, true);
+                    var savedUser = $fillUser, savedPass = $fillPass;
+                    if (savedPass && !pw.value) {
+                      var u = userField(pw);
+                      if (u && savedUser && !u.value) {
+                        u.value = savedUser;
+                        u.dispatchEvent(new Event('input', {bubbles:true}));
+                      }
+                      pw.value = savedPass;
+                      pw.dispatchEvent(new Event('input', {bubbles:true}));
+                      pw.dispatchEvent(new Event('change', {bubbles:true}));
+                    }
+                  })(pws[i]);
+                }
+              }
+              hook();
+              new MutationObserver(hook).observe(document.documentElement, {childList:true, subtree:true});
+            })();
+        """.trimIndent()
+        view.evaluateJavascript(js, null)
     }
 
     private fun showPowerToolsSheet(tab: BrowserTab) {
@@ -2504,6 +2965,7 @@ class MainActivity : Activity() {
             javaScriptCanOpenWindowsAutomatically = true
         }
         applySettings(webView, tab)
+        webView.addJavascriptInterface(PasswordBridge(), "TabVaultPasswords")
 
         webView.setFindListener { activeMatchOrdinal, numberOfMatches, isDoneCounting ->
             if (isDoneCounting) {
@@ -2570,6 +3032,11 @@ class MainActivity : Activity() {
                 tab.isLoading = false
                 tab.url = url
                 runScripts(view, tab, url)
+                injectPasswordScript(view, url)
+                // Keep the saved Google session fresh while the vault tab is used.
+                if (tab.isVaultTab && url.contains("google.")) {
+                    harvestGoogleAccounts(silent = true)
+                }
                 if (url.startsWith("http") && !tab.isBurnAfterClose) recordHistory(tab.title, url)
                 if (tab == currentTab) {
                     updateReloadIcon(false)
@@ -2829,7 +3296,7 @@ class MainActivity : Activity() {
     private fun saveTabs() {
         val array = JSONArray()
         for (tab in tabs) {
-            if (tab.sharedProfile || tab.isBurnAfterClose) continue
+            if (tab.sharedProfile || tab.isBurnAfterClose || tab.isVaultTab) continue
             array.put(
                 JSONObject()
                     .put("profile", tab.profileName)
