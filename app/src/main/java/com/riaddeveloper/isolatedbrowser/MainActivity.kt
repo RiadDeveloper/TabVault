@@ -630,15 +630,15 @@ class MainActivity : Activity() {
             container.addView(catScroll)
             container.addView(burnBox)
 
-            // Google accounts saved in the browser vault can ride along.
-            val googleBox = CheckBox(this).apply {
-                text = "👤 Use my Google accounts in this tab"
-                setTextColor(VaultTheme.TEXT)
-                textSize = 13.5f
-                isChecked = prefBool("google_new_tabs", true)
+            // Google login belongs to the browser, not to a tab: every tab
+            // gets it automatically, no tick needed. Other sites stay
+            // isolated unless the share tick below is used.
+            container.addView(TextView(this).apply {
+                text = "👤 Google accounts are saved in the browser and work in every tab"
+                setTextColor(VaultTheme.TEXT_DIM)
+                textSize = 13f
                 setPadding(0, dp(4), 0, dp(4))
-            }
-            if (AccountVault.hasGoogleAccounts(this)) container.addView(googleBox)
+            })
 
             // Tick to carry this site's login into the new tab.
             val fromTab = currentTab
@@ -667,12 +667,11 @@ class MainActivity : Activity() {
                 val shareSite = shareBox.isChecked && fromTab != null &&
                     fromTab.url.startsWith("http")
                 newTab(
-                    url = if (shareSite) fromTab!!.url else BrowserTab.HOME_URL,
+                    url = if (shareSite) shareTargetUrl(fromTab!!.url) else BrowserTab.HOME_URL,
                     name = nameInput.text.toString().trim(),
                     colorTag = selectedColor,
                     category = selectedCat,
                     burnAfterClose = burnBox.isChecked,
-                    shareGoogle = googleBox.isChecked && AccountVault.hasGoogleAccounts(this),
                     shareSiteFrom = if (shareSite) fromTab else null
                 )
             }.apply {
@@ -820,13 +819,60 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Where a shared-login tab should open. A sign-in form URL would show
+     *  the form again even with a good session, so open the site root. */
+    private fun shareTargetUrl(url: String): String {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return url
+        val host = uri.host ?: return url
+        return if (url.contains("/signin") || url.contains("ServiceLogin")) {
+            "https://$host/"
+        } else url
+    }
+
+    private fun isGoogleHost(host: String?): Boolean {
+        if (host.isNullOrBlank()) return false
+        val h = host.lowercase()
+        return h == "google.com" || h.endsWith(".google.com") ||
+            h == "youtube.com" || h.endsWith(".youtube.com")
+    }
+
+    private fun profileCookies(profileName: String): CookieManager? =
+        if (isolationSupported) {
+            runCatching {
+                ProfileStore.getInstance().getOrCreateProfile(profileName).cookieManager
+            }.getOrNull()
+        } else null
+
+    /**
+     * Google login is browser-level. Pick the session up from any tab that
+     * has one (the user may have logged in in a normal tab, not the vault
+     * tab) and save it into the encrypted browser vault.
+     */
+    private fun harvestGoogleFromAllTabs() {
+        if (!isolationSupported) return
+        for (tab in tabs) {
+            val cookies = profileCookies(tab.profileName) ?: continue
+            AccountVault.harvestGoogleSession(this, cookies)
+        }
+        vaultCookieManager()?.let { AccountVault.harvestGoogleSession(this, it) }
+    }
+
+    /** Give the browser's Google session to every tab profile. */
+    private fun syncGoogleToAllTabs() {
+        if (!isolationSupported || !AccountVault.hasGoogleAccounts(this)) return
+        for (tab in tabs) {
+            val target = profileCookies(tab.profileName) ?: continue
+            target.setAcceptCookie(true)
+            AccountVault.injectGoogleSession(this, target)
+        }
+    }
+
     private fun newTab(
         url: String = BrowserTab.HOME_URL,
         name: String = "",
         colorTag: Int = 0,
         category: String = "General",
         burnAfterClose: Boolean = false,
-        shareGoogle: Boolean = false,
         shareSiteFrom: BrowserTab? = null
     ) {
         if (!isolationSupported && tabs.isNotEmpty()) {
@@ -841,23 +887,38 @@ class MainActivity : Activity() {
             category = category,
             isBurnAfterClose = burnAfterClose
         )
-        // Hand the vault Google session and/or the shared site login to the
-        // new tab's own profile before anything loads, so it opens logged in.
-        // Without the ticks the tab stays fully isolated, as before.
-        if (isolationSupported && (shareGoogle || shareSiteFrom != null)) {
-            runCatching {
-                val target = ProfileStore.getInstance()
-                    .getOrCreateProfile(tab.profileName).cookieManager
+        tabs.add(tab)
+        if (isolationSupported) {
+            // Bind the WebView to its profile first: cookies set on a
+            // profile before any WebView uses it can be dropped when the
+            // profile really starts, which is why shared logins vanished.
+            ensureWebView(tab)
+            // Google accounts live in the browser: refresh the vault from
+            // any logged-in tab, then hand the session to the new tab.
+            // Always, no tick. Other sites stay isolated.
+            harvestGoogleFromAllTabs()
+            val target = profileCookies(tab.profileName)
+            if (target != null) {
                 target.setAcceptCookie(true)
-                if (shareGoogle) AccountVault.injectGoogleSession(this, target)
+                AccountVault.injectGoogleSession(this, target)
                 if (shareSiteFrom != null) {
-                    val from = ProfileStore.getInstance()
-                        .getProfile(shareSiteFrom.profileName)?.cookieManager
-                    if (from != null) CookieShare.copySiteLogin(from, target, shareSiteFrom.url)
+                    val from = profileCookies(shareSiteFrom.profileName)
+                    val copied = if (from != null) {
+                        CookieShare.copySiteLogin(from, target, shareSiteFrom.url)
+                    } else 0
+                    if (copied == 0 && !isGoogleHost(
+                            runCatching { Uri.parse(shareSiteFrom.url).host }.getOrNull()
+                        )
+                    ) {
+                        Toast.makeText(
+                            this,
+                            "No login found on that site in the other tab yet",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                 }
             }
         }
-        tabs.add(tab)
         selectTab(tabs.lastIndex)
         saveTabs()
     }
@@ -1423,10 +1484,11 @@ class MainActivity : Activity() {
         ).show()
     }
 
-    /** Read the Google session out of the vault tab into the encrypted vault. */
+    /** Read the Google session out of any tab into the encrypted vault. */
     private fun harvestGoogleAccounts(silent: Boolean = false) {
-        val cookies = vaultCookieManager() ?: return
-        val saved = AccountVault.harvestGoogleSession(this, cookies)
+        harvestGoogleFromAllTabs()
+        syncGoogleToAllTabs()
+        val saved = if (AccountVault.hasGoogleAccounts(this)) 1 else 0
         // Pick up the account emails shown on the Google page, for the list.
         tabs.firstOrNull { it.isVaultTab }?.webView?.evaluateJavascript(
             "document.body ? document.body.innerText : ''"
@@ -1452,8 +1514,9 @@ class MainActivity : Activity() {
             VaultTheme.showBottomSheet(
                 this,
                 title = "Google Accounts",
-                subtitle = "Saved in the browser, given to new tabs. Encrypted on this phone."
+                subtitle = "Google login lives in the browser and works in every tab. Encrypted on this phone."
             ) { container, dialog ->
+                harvestGoogleFromAllTabs()
                 val emails = AccountVault.googleEmails(this)
                 val has = AccountVault.hasGoogleAccounts(this)
                 container.addView(TextView(this).apply {
@@ -1461,24 +1524,22 @@ class MainActivity : Activity() {
                         emails.isNotEmpty() -> emails.joinToString("\n") { "👤  $it" }
                         has -> "👤  Google account saved"
                         else -> "No Google account saved yet.\n" +
-                            "Open the vault tab, log in with all your Google accounts " +
-                            "(use \"Use another account\" for more), then come back here."
+                            "Log in to Google once, in any tab or in the vault tab " +
+                            "(use \"Use another account\" for more). After that every " +
+                            "tab opens Google already logged in."
                     }
                     setTextColor(VaultTheme.TEXT)
                     textSize = 14f
                     setPadding(0, 0, 0, dp(12))
                 })
 
-                val autoBox = CheckBox(this).apply {
-                    text = "Give my Google accounts to every new tab"
-                    setTextColor(VaultTheme.TEXT)
-                    textSize = 13.5f
-                    isChecked = prefBool("google_new_tabs", true)
-                    setOnCheckedChangeListener { _, checked ->
-                        setPref("google_new_tabs", checked)
-                    }
-                }
-                container.addView(autoBox)
+                container.addView(TextView(this).apply {
+                    text = "✓ Every tab gets these Google accounts automatically. " +
+                        "Other websites stay isolated per tab."
+                    setTextColor(VaultTheme.TEXT_DIM)
+                    textSize = 13f
+                    setPadding(0, 0, 0, dp(4))
+                })
 
                 fun row(label: String, primary: Boolean = false, danger: Boolean = false, onClick: () -> Unit) {
                     container.addView(
@@ -1494,19 +1555,17 @@ class MainActivity : Activity() {
                 }
 
                 row("Add / manage Google accounts", primary = true) { openGoogleVaultTab() }
-                row("Save accounts from vault tab") { harvestGoogleAccounts() }
+                row("Save accounts from my tabs") { harvestGoogleAccounts() }
                 if (has) {
-                    row("Use in current tab") {
-                        val tab = currentTab
-                        if (tab != null && isolationSupported) {
-                            runCatching {
-                                val target = ProfileStore.getInstance()
-                                    .getOrCreateProfile(tab.profileName).cookieManager
-                                AccountVault.injectGoogleSession(this, target)
-                            }
-                            tab.webView?.reload()
-                            Toast.makeText(this, "Google accounts added to this tab", Toast.LENGTH_SHORT).show()
-                        }
+                    row("Sync Google accounts to all tabs now") {
+                        harvestGoogleFromAllTabs()
+                        syncGoogleToAllTabs()
+                        currentTab?.webView?.reload()
+                        Toast.makeText(
+                            this,
+                            "Google accounts synced to every tab",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                     row("Remove saved Google accounts", danger = true) {
                         AccountVault.clearGoogleAccounts(this)
@@ -3760,9 +3819,16 @@ class MainActivity : Activity() {
                 tab.url = url
                 runScripts(view, tab, url)
                 injectPasswordScript(view, url)
-                // Keep the saved Google session fresh while the vault tab is used.
-                if (tab.isVaultTab && url.contains("google.")) {
-                    harvestGoogleAccounts(silent = true)
+                // Google login belongs to the browser: a login in any tab
+                // is saved to the vault and given to every other tab.
+                val finishedHost = runCatching { Uri.parse(url).host }.getOrNull()
+                if (isGoogleHost(finishedHost)) {
+                    val cookies = profileCookies(tab.profileName)
+                    if (cookies != null &&
+                        AccountVault.harvestGoogleSession(this@MainActivity, cookies) > 0
+                    ) {
+                        syncGoogleToAllTabs()
+                    }
                 }
                 if (url.startsWith("http") && !tab.isBurnAfterClose) recordHistory(tab.title, url)
                 if (tab == currentTab) {
@@ -3927,6 +3993,18 @@ class MainActivity : Activity() {
             if (prefBool("https_only", true) && url.startsWith("http://")) url = PrivacyEngine.upgradeToHttps(url)
         }
         tab.url = url
+        // Opening a Google page in any tab: hand it the browser's Google
+        // session first, so it opens logged in without a fresh login.
+        if (isolationSupported && isGoogleHost(
+                runCatching { Uri.parse(url).host }.getOrNull()
+            )
+        ) {
+            harvestGoogleFromAllTabs()
+            profileCookies(tab.profileName)?.let { target ->
+                target.setAcceptCookie(true)
+                AccountVault.injectGoogleSession(this, target)
+            }
+        }
         if (url == BrowserTab.HOME_URL) {
             tab.title = "New tab"
             webView.loadDataWithBaseURL(

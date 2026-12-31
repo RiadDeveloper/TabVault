@@ -174,23 +174,39 @@ object AccountVault {
         return (0 until array.length()).map { array.optString(it) }.filter { it.isNotBlank() }
     }
 
+    /** True when a cookie header carries a real Google sign-in session. */
+    fun hasSessionCookie(cookieHeader: String?): Boolean {
+        if (cookieHeader.isNullOrBlank()) return false
+        val names = cookieHeader.split(";").map { it.trim().substringBefore('=').trim() }
+        return names.any { it == "SID" || it == "__Secure-1PSID" || it == "__Secure-3PSID" }
+    }
+
     /**
-     * Read the Google session cookies out of the vault profile and store them
-     * encrypted, so they can be handed to new tabs later.
+     * Read the Google session cookies out of a tab profile and store them
+     * encrypted in the browser vault. Google login is browser-level: a
+     * login in any tab becomes the browser's Google login for every tab.
+     * A logged-out profile never overwrites a saved session.
      * Returns how many cookie sets were saved.
      */
     fun harvestGoogleSession(ctx: Context, vaultCookies: CookieManager): Int {
-        val collected = JSONObject()
+        val data = load(ctx)
+        val collected = data.optJSONObject("google_cookies") ?: JSONObject()
+        var saved = 0
         for (url in GOOGLE_URLS) {
             val cookie = runCatching { vaultCookies.getCookie(url) }.getOrNull()
-            if (!cookie.isNullOrBlank()) collected.put(url, cookie)
+            if (cookie.isNullOrBlank()) continue
+            val old = collected.optString(url)
+            // Only a real session may replace a saved one.
+            if (hasSessionCookie(cookie) || !hasSessionCookie(old)) {
+                collected.put(url, cookie)
+                saved++
+            }
         }
-        if (collected.length() == 0) return 0
-        val data = load(ctx)
+        if (saved == 0) return 0
         data.put("google_cookies", collected)
         data.put("google_updated", System.currentTimeMillis())
         save(ctx, data)
-        return collected.length()
+        return saved
     }
 
     fun saveGoogleEmails(ctx: Context, emails: List<String>) {
@@ -244,26 +260,34 @@ object CookieShare {
         if (cookieHeader.isBlank()) return 0
         val host = runCatching { Uri.parse(url).host }.getOrNull() ?: return 0
         var count = 0
+        // Far-future expiry: plain session cookies can be dropped when a
+        // WebView profile is recreated, which made shared logins vanish.
+        val expires = "Expires=Wed, 01 Jan 2031 00:00:00 GMT"
         for (pair in cookieHeader.split(";")) {
             val trimmed = pair.trim()
             val eq = trimmed.indexOf('=')
             if (eq <= 0) continue
             val name = trimmed.substring(0, eq).trim()
             val value = trimmed.substring(eq + 1).trim()
-            val builder = StringBuilder()
-                .append(name).append('=').append(value)
-                .append("; Path=/")
+            val secure = url.startsWith("https://") ||
+                name.startsWith("__Secure-") || name.startsWith("__Host-")
+            // CookieManager hides the original attributes, so set both the
+            // domain form (sent to every subdomain, like Google's SID) and
+            // the host-only form. __Host- cookies must stay host-only.
+            val variants = mutableListOf<String>()
             if (!name.startsWith("__Host-")) {
-                builder.append("; Domain=").append(domainFor(host))
+                variants.add("$name=$value; Path=/; Domain=${domainFor(host)}; $expires" +
+                    if (secure) "; Secure; SameSite=None" else "")
             }
-            if (url.startsWith("https://") || name.startsWith("__Secure-") || name.startsWith("__Host-")) {
-                builder.append("; Secure")
+            variants.add("$name=$value; Path=/; $expires" +
+                if (secure) "; Secure; SameSite=None" else "")
+            for (cookie in variants) {
+                val ok = runCatching {
+                    target.setCookie(url, cookie)
+                    true
+                }.getOrDefault(false)
+                if (ok) count++
             }
-            val ok = runCatching {
-                target.setCookie(url, builder.toString())
-                true
-            }.getOrDefault(false)
-            if (ok) count++
         }
         return count
     }
