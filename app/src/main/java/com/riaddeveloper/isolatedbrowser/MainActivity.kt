@@ -1369,6 +1369,7 @@ class MainActivity : Activity() {
                 setPref("desktop", !prefBool("desktop", false))
                 tab.webView?.let { applySettings(it); it.reload() }
             }
+            menuRow("⚡", "100 Power Tools", "New") { showPowerTools100() }
             menuRow("🛠", "Power Tools & Utilities", "Split, PDF, Night Light...") { showPowerToolsSheet(tab) }
             menuRow("🧪", "DevTools (Console & Network)", "Inspect") { VaultDialogs.showDevToolsSheet(this, tab) }
             menuRow("📤", "Share & Copy Link") { sharePage(tab) }
@@ -1780,6 +1781,447 @@ class MainActivity : Activity() {
             })();
         """.trimIndent()
         view.evaluateJavascript(js, null)
+    }
+
+    // -------------------------------------------------- 100 Power Tools (1.0.6)
+
+    private fun showPowerTools100() {
+        VaultTheme.showBottomSheet(
+            this,
+            title = "⚡ 100 Power Tools",
+            subtitle = "Page, media, text, math and browser tools. All run on your phone."
+        ) { container, dialog ->
+            val search = VaultTheme.styledInput(this, "Search tools...")
+            container.addView(search)
+            val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            container.addView(listBox)
+
+            fun render(query: String) {
+                listBox.removeAllViews()
+                var lastCategory = ""
+                for (tool in PowerTools.all) {
+                    if (query.isNotBlank() &&
+                        !tool.title.contains(query, true) &&
+                        !tool.category.contains(query, true)
+                    ) continue
+                    if (tool.category != lastCategory) {
+                        lastCategory = tool.category
+                        listBox.addView(TextView(this).apply {
+                            text = lastCategory.uppercase()
+                            textSize = 11f
+                            setTypeface(typeface, Typeface.BOLD)
+                            setTextColor(VaultTheme.accentColor())
+                            setPadding(0, dp(14), 0, dp(6))
+                        })
+                    }
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = VaultTheme.rippleRoundedBg(
+                            this@MainActivity, VaultTheme.SURFACE_LIGHT, 12, VaultTheme.BORDER, 1
+                        )
+                        setPadding(dp(14), dp(9), dp(14), dp(9))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(6) }
+                        setOnClickListener {
+                            dialog.dismiss()
+                            runPowerTool(tool)
+                        }
+                    }
+                    row.addView(TextView(this).apply {
+                        text = tool.title
+                        textSize = 14.5f
+                        setTextColor(VaultTheme.TEXT)
+                    })
+                    row.addView(TextView(this).apply {
+                        text = tool.sub
+                        textSize = 12f
+                        setTextColor(VaultTheme.TEXT_DIM)
+                    })
+                    listBox.addView(row)
+                }
+                if (listBox.childCount == 0) {
+                    listBox.addView(TextView(this).apply {
+                        text = "No tool matches \"$query\""
+                        setTextColor(VaultTheme.TEXT_DIM)
+                        setPadding(0, dp(16), 0, dp(16))
+                    })
+                }
+            }
+            render("")
+            search.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
+                override fun onTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
+                override fun afterTextChanged(e: Editable?) {
+                    render(e?.toString()?.trim() ?: "")
+                }
+            })
+        }
+    }
+
+    private fun showToolResult(title: String, result: String) {
+        VaultTheme.showCenterDialog(this, title = title, subtitle = "") { container, dialog ->
+            container.addView(TextView(this).apply {
+                text = result.ifBlank { "(empty)" }
+                setTextColor(VaultTheme.TEXT)
+                textSize = 13.5f
+                setTextIsSelectable(true)
+                setPadding(0, 0, 0, dp(12))
+            })
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(VaultTheme.actionButton(this, "Copy") {
+                val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText(title, result))
+                Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginEnd = dp(8) }
+            })
+            row.addView(VaultTheme.actionButton(this, "Close", primary = true) {
+                dialog.dismiss()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            container.addView(row)
+        }
+    }
+
+    private fun runPowerTool(tool: PowerTool) {
+        val tab = currentTab
+        // Page and media JavaScript tools.
+        PowerTools.jsActions[tool.id]?.let { js ->
+            tab?.webView?.evaluateJavascript("(function(){try{$js}catch(e){}})();", null)
+            Toast.makeText(this, tool.title + " applied", Toast.LENGTH_SHORT).show()
+            return
+        }
+        PowerTools.jsResults[tool.id]?.let { js ->
+            val webView = tab?.webView
+            if (webView == null) {
+                Toast.makeText(this, "Open a page first", Toast.LENGTH_SHORT).show()
+                return
+            }
+            webView.evaluateJavascript(js) { raw ->
+                val text = runCatching {
+                    org.json.JSONTokener(raw).nextValue() as? String
+                }.getOrNull() ?: raw ?: ""
+                showToolResult(tool.title, text)
+            }
+            return
+        }
+        // Text tools: input dialog, transform, result.
+        if (tool.category == "Text & Code") {
+            if (tool.id == "uuid" || tool.id == "password-gen") {
+                showToolResult(tool.title, PowerTools.transformText(tool.id, "") ?: "")
+                return
+            }
+            VaultTheme.showCenterDialog(this, title = tool.title, subtitle = tool.sub) { container, dialog ->
+                val input = VaultTheme.styledInput(
+                    this,
+                    if (tool.id == "lorem") "How many sentences? (e.g. 3)" else "Type or paste text",
+                    singleLine = false
+                ).apply { minLines = 4; gravity = Gravity.TOP or Gravity.START }
+                container.addView(input)
+                container.addView(VaultTheme.actionButton(this, "Run", primary = true) {
+                    val text = input.text.toString()
+                    dialog.dismiss()
+                    if (tool.id == "qr-text") {
+                        VaultDialogs.showQrCodeDialog(this, "QR Code", text)
+                    } else {
+                        val result = PowerTools.transformText(tool.id, text)
+                        if (result == null) {
+                            Toast.makeText(this, "That input does not fit this tool", Toast.LENGTH_LONG).show()
+                        } else showToolResult(tool.title, result)
+                    }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(10) }
+                })
+            }
+            return
+        }
+        // Math and time tools.
+        if (tool.category == "Math & Time") {
+            when (tool.id) {
+                "dice", "coin" -> {
+                    showToolResult(tool.title, PowerTools.computeMath(tool.id, "") ?: "")
+                    return
+                }
+                "stopwatch" -> { showStopwatch(); return }
+                "countdown" -> { showCountdown(); return }
+            }
+            VaultTheme.showCenterDialog(
+                this, title = tool.title, subtitle = PowerTools.mathHint(tool.id)
+            ) { container, dialog ->
+                val input = VaultTheme.styledInput(this, PowerTools.mathHint(tool.id))
+                container.addView(input)
+                container.addView(VaultTheme.actionButton(this, "Calculate", primary = true) {
+                    val result = PowerTools.computeMath(tool.id, input.text.toString())
+                    dialog.dismiss()
+                    if (result == null) {
+                        Toast.makeText(
+                            this, "Check the format: " + PowerTools.mathHint(tool.id),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else showToolResult(tool.title, result)
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(10) }
+                })
+            }
+            return
+        }
+        // Browser tools.
+        runBrowserTool(tool, tab)
+    }
+
+    private fun showStopwatch() {
+        VaultTheme.showCenterDialog(this, title = "Stopwatch", subtitle = "") { container, dialog ->
+            val display = TextView(this).apply {
+                text = "00:00.0"
+                textSize = 34f
+                gravity = Gravity.CENTER
+                setTextColor(VaultTheme.TEXT)
+                setPadding(0, dp(8), 0, dp(12))
+            }
+            container.addView(display)
+            var startAt = 0L
+            var running = false
+            val handler = android.os.Handler(mainLooper)
+            val tick = object : Runnable {
+                override fun run() {
+                    if (!running) return
+                    val ms = System.currentTimeMillis() - startAt
+                    display.text = String.format(
+                        Locale.US, "%02d:%02d.%d",
+                        ms / 60000, (ms / 1000) % 60, (ms / 100) % 10
+                    )
+                    handler.postDelayed(this, 100)
+                }
+            }
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(VaultTheme.actionButton(this, "Start / Stop", primary = true) {
+                running = !running
+                if (running) {
+                    startAt = System.currentTimeMillis()
+                    handler.post(tick)
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginEnd = dp(8) }
+            })
+            row.addView(VaultTheme.actionButton(this, "Close") {
+                running = false
+                dialog.dismiss()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            container.addView(row)
+        }
+    }
+
+    private fun showCountdown() {
+        VaultTheme.showCenterDialog(
+            this, title = "Countdown Timer", subtitle = "Minutes, e.g. 5"
+        ) { container, dialog ->
+            val input = VaultTheme.styledInput(this, "Minutes")
+            container.addView(input)
+            val display = TextView(this).apply {
+                textSize = 28f
+                gravity = Gravity.CENTER
+                setTextColor(VaultTheme.TEXT)
+                setPadding(0, dp(10), 0, dp(4))
+            }
+            container.addView(display)
+            container.addView(VaultTheme.actionButton(this, "Start", primary = true) {
+                val minutes = input.text.toString().toDoubleOrNull() ?: 0.0
+                if (minutes <= 0) {
+                    Toast.makeText(this, "Enter minutes first", Toast.LENGTH_SHORT).show()
+                    return@actionButton
+                }
+                var left = (minutes * 60).toLong()
+                val handler = android.os.Handler(mainLooper)
+                val tick = object : Runnable {
+                    override fun run() {
+                        if (left <= 0) {
+                            display.text = "⏰ Time up!"
+                            Toast.makeText(
+                                this@MainActivity, "Countdown finished", Toast.LENGTH_LONG
+                            ).show()
+                            return
+                        }
+                        display.text = String.format(
+                            Locale.US, "%02d:%02d", left / 60, left % 60
+                        )
+                        left--
+                        handler.postDelayed(this, 1000)
+                    }
+                }
+                handler.post(tick)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            })
+        }
+    }
+
+    private fun runBrowserTool(tool: PowerTool, tab: BrowserTab?) {
+        fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+        when (tool.id) {
+            "clear-cache" -> {
+                tabs.forEach { it.webView?.clearCache(true) }
+                toast("Browser cache cleared")
+            }
+            "clear-cookies-tab" -> {
+                if (tab != null && isolationSupported) {
+                    runCatching {
+                        ProfileStore.getInstance().getProfile(tab.profileName)
+                            ?.cookieManager?.removeAllCookies(null)
+                    }
+                    tab.webView?.reload()
+                    toast("This tab's cookies cleared")
+                }
+            }
+            "clear-history" -> {
+                setPref(KEY_HISTORY, "[]")
+                toast("History cleared")
+            }
+            "tab-stats" -> showToolResult(
+                tool.title,
+                "Open tabs: ${tabs.size}\n" +
+                    "Pinned: ${tabs.count { it.isPinned }}\n" +
+                    "Sleeping: ${tabs.count { it.isSuspended }}\n" +
+                    "Burn-after-close: ${tabs.count { it.isBurnAfterClose }}\n" +
+                    "Ads blocked this tab: ${tab?.blockedAdsCount ?: 0}\n" +
+                    "Extensions: ${loadExtensions().length()}\n" +
+                    "Saved passwords: ${AccountVault.passwords(this).size}"
+            )
+            "copy-tab-urls" -> {
+                val urls = tabs.joinToString("\n") { it.url }
+                val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("tab urls", urls))
+                toast("${tabs.size} tab URLs copied")
+            }
+            "close-other-tabs" -> {
+                val keep = tab ?: return
+                tabs.filter { it !== keep && !it.isPinned }.toList().forEach { victim ->
+                    val at = tabs.indexOf(victim)
+                    if (at >= 0) closeTab(at)
+                }
+                toast("Other tabs closed")
+            }
+            "close-right-tabs" -> {
+                val at = currentIndex
+                while (tabs.size > at + 1) {
+                    val victim = tabs.last()
+                    if (victim.isPinned) break
+                    closeTab(tabs.lastIndex)
+                }
+                toast("Tabs to the right closed")
+            }
+            "duplicate-tab" -> tab?.let {
+                newTab(url = it.url, name = displayName(it) + " (Copy)",
+                    colorTag = it.colorTag, category = it.category)
+            }
+            "bookmark-all" -> {
+                var count = 0
+                for (t in tabs) {
+                    if (t.url.startsWith("http")) {
+                        addBookmarkQuiet(t)
+                        count++
+                    }
+                }
+                toast("$count tabs bookmarked")
+            }
+            "sort-tabs" -> {
+                val current = tab
+                tabs.sortBy { displayName(it).lowercase() }
+                currentIndex = tabs.indexOf(current).coerceAtLeast(0)
+                renderTabStrip()
+                saveTabs()
+                toast("Tabs sorted by name")
+            }
+            "storage-usage" -> {
+                val dir = filesDir.parentFile
+                val bytes = dir?.walkTopDown()?.sumOf { if (it.isFile) it.length() else 0L } ?: 0L
+                showToolResult(
+                    tool.title,
+                    "TabVault data: ${FastDownloader.formatBytes(bytes)}\n" +
+                        "History entries: ${jsonList(KEY_HISTORY).length()}\n" +
+                        "Bookmarks: ${jsonList(KEY_BOOKMARKS).length()}"
+                )
+            }
+            "page-info" -> tab?.let {
+                showToolResult(
+                    tool.title,
+                    "Title: ${displayName(it)}\nURL: ${it.url}\n" +
+                        "Secure: ${if (it.url.startsWith("https")) "Yes (HTTPS)" else "No"}\n" +
+                        "Ads blocked: ${it.blockedAdsCount}"
+                )
+            }
+            "copy-page-url" -> tab?.let {
+                val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("url", it.url))
+                toast("URL copied")
+            }
+            "copy-page-title" -> tab?.let {
+                val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("title", displayName(it)))
+                toast("Title copied")
+            }
+            "share-page" -> tab?.let { sharePage(it) }
+            "find-in-page" -> openFindBar()
+            "desktop-toggle" -> {
+                setPref("desktop", !prefBool("desktop", false))
+                tab?.webView?.let { applySettings(it); it.reload() }
+                toast("Desktop site " + if (prefBool("desktop", false)) "ON" else "OFF")
+            }
+            "adblock-toggle" -> {
+                setPref("ad_block", !prefBool("ad_block", true))
+                tab?.webView?.reload()
+                toast("Ad blocker " + if (prefBool("ad_block", true)) "ON" else "OFF")
+            }
+            "https-toggle" -> {
+                setPref("https_only", !prefBool("https_only", true))
+                toast("HTTPS-only " + if (prefBool("https_only", true)) "ON" else "OFF")
+            }
+            "force-dark-toggle" -> {
+                setPref("force_dark", !prefBool("force_dark", false))
+                tab?.webView?.reload()
+                toast("Force dark " + if (prefBool("force_dark", false)) "ON" else "OFF")
+            }
+            "reader" -> showReaderModeSheet()
+            "translate" -> tab?.let { t ->
+                VaultDialogs.showTranslateDialog(this) { lang ->
+                    loadInTab(t, "https://translate.google.com/translate?sl=auto&tl=$lang&u=" +
+                        URLEncoder.encode(t.url, "UTF-8"))
+                }
+            }
+            "screenshot" -> tab?.webView?.let {
+                VaultDialogs.captureScreenshot(this, it, displayName(tab))
+            }
+            "save-pdf" -> tab?.webView?.let {
+                VaultDialogs.savePageAsPdf(this, it, displayName(tab))
+            }
+            "offline-save" -> tab?.let { saveOfflinePage(it) }
+            else -> toast(tool.title)
+        }
+    }
+
+    private fun addBookmarkQuiet(tab: BrowserTab) {
+        val bookmarks = jsonList(KEY_BOOKMARKS)
+        bookmarks.put(
+            JSONObject()
+                .put("title", displayName(tab))
+                .put("url", tab.url)
+                .put("folder", tab.category)
+                .put("time", System.currentTimeMillis())
+        )
+        setPref(KEY_BOOKMARKS, bookmarks.toString())
     }
 
     private fun showPowerToolsSheet(tab: BrowserTab) {
@@ -3648,19 +4090,19 @@ class MainActivity : Activity() {
         <style>
           :root{--acc:$accentHex;}
           *{box-sizing:border-box}
-          body{background:#0D0F14;color:#F2F5F9;font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+          body{background:radial-gradient(120% 90% at 50% 0%,#17303A 0%,#0D0F14 55%);color:#F2F5F9;font-family:-apple-system,BlinkMacSystemFont,sans-serif;
                margin:0;padding:36px 20px;text-align:center;animation:fadeIn .35s ease}
           @keyframes fadeIn{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
           .badge{display:inline-block;padding:5px 12px;border-radius:999px;background:#161922;
                  border:1px solid #2E3548;color:var(--acc);font-size:11px;font-weight:700;letter-spacing:.6px;margin-bottom:14px}
-          h1{font-size:30px;margin:0 0 6px;letter-spacing:-0.5px}
+          h1{font-size:38px;margin:0 0 6px;letter-spacing:-1px;background:linear-gradient(90deg,#F2F5F9,var(--acc));-webkit-background-clip:text;background-clip:text;color:transparent}
           #clock{font-size:13px;color:#8E99AA;margin-bottom:22px}
           form{margin:0 auto 26px;max-width:480px;display:flex;background:#161922;border:1px solid #2E3548;border-radius:999px;padding:4px}
           input{flex:1;padding:11px 16px;border:0;background:transparent;color:#F2F5F9;font-size:15px;outline:none}
           button{padding:10px 20px;border:0;border-radius:999px;background:var(--acc);color:#0D0F14;font-size:14px;font-weight:700}
           .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;max-width:480px;margin:0 auto}
-          .tile{display:flex;flex-direction:column;align-items:center;padding:14px 6px;background:#161922;
-                border:1px solid #2E3548;border-radius:16px;text-decoration:none;color:#F2F5F9;font-size:12px;
+          .tile{display:flex;flex-direction:column;align-items:center;padding:16px 6px;background:rgba(32,37,50,.72);backdrop-filter:blur(8px);
+                border:1px solid rgba(72,245,226,.22);border-radius:18px;box-shadow:0 8px 24px rgba(0,0,0,.35);text-decoration:none;color:#F2F5F9;font-size:12px;
                 transition:transform .15s}
           .tile:active{transform:scale(.94)}
           .ico{font-size:20px;margin-bottom:6px}
@@ -3683,7 +4125,7 @@ class MainActivity : Activity() {
           <a class="tile" href="https://duckduckgo.com"><span class="ico">🦆</span>DDG</a>
           <a class="tile" href="https://news.ycombinator.com"><span class="ico">⚡</span>HN</a>
         </div>
-        <div class="foot">Every tab has zero shared cookies, cache, or storage.<br>TabVault v2.0 &bull; Riad Developer</div>
+        <div class="foot">Every tab isolated. Google accounts and passwords safe in your vault.<br>TabVault 1.0.6 &bull; Riad Developer</div>
         <script>
           function tick(){var d=new Date();document.getElementById('clock').textContent=d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+' • '+d.toDateString();}
           tick();setInterval(tick,15000);
