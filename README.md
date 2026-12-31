@@ -17,7 +17,7 @@ Each tab gets its own Android WebView **profile** (`androidx.webkit` multi-profi
 - Popups opened by a page become tabs sharing only the parent tab's profile.
 - Downloads send only the current tab's cookies.
 
-## Features (v2.0)
+## Features (1.0.3)
 
 ### Privacy, Security & Isolation
 - Built-in **Ad & Tracker Blocker** with live blocked counter & per-site whitelist
